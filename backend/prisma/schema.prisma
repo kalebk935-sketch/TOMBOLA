@@ -1,0 +1,411 @@
+// Plateforme Tombola — Schéma de base de données
+// PostgreSQL + Prisma. Les montants utilisent Decimal (jamais de float).
+// USD et CDF ne sont jamais additionnés : chaque montant porte sa devise.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────── Énumérations ───────────────
+
+enum Currency {
+  USD
+  CDF
+}
+
+enum RaffleStatus {
+  DRAFT        // brouillon, invisible
+  SCHEDULED    // ouverture programmée
+  OPEN         // ventes ouvertes
+  SUSPENDED    // suspendue manuellement
+  SOLD_OUT     // tous les billets confirmés
+  CLOSED       // ventes terminées
+  DRAWN        // tirage enregistré
+  ARCHIVED
+}
+
+enum TicketStatus {
+  AVAILABLE
+  RESERVED              // réservation 10 min
+  PENDING_VERIFICATION  // preuve envoyée, en attente admin
+  SOLD
+}
+
+enum OrderStatus {
+  RESERVED
+  PENDING_VERIFICATION
+  CONFIRMED
+  REJECTED
+  EXPIRED
+  CANCELLED
+}
+
+enum PaymentOperator {
+  MPESA
+  AIRTEL_MONEY
+  ORANGE_MONEY
+}
+
+enum PaymentMethod {
+  MANUAL
+  AUTOMATIC
+}
+
+enum PaymentStatus {
+  SUBMITTED
+  APPROVED
+  REJECTED
+}
+
+enum WinnerNameDisplay {
+  HIDDEN          // aucun nom
+  FIRST_INITIAL   // « Jean M. » (défaut)
+  FULL
+}
+
+enum DiscountType {
+  PERCENT
+  FIXED_UNIT_PRICE
+}
+
+enum NotificationAudience {
+  ADMIN
+  PARTICIPANT
+}
+
+// ─────────────── Administration ───────────────
+
+model Admin {
+  id             String    @id @default(cuid())
+  username       String    @unique
+  displayName    String
+  passwordHash   String    // Argon2id
+  isSuperAdmin   Boolean   @default(false) // seul à créer/désactiver des admins
+  isActive       Boolean   @default(true)
+  failedLogins   Int       @default(0)
+  lockedUntil    DateTime?
+  lastLoginAt    DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  sessions       AdminSession[]
+  auditLogs      AuditLog[]
+  reviewedPayments Payment[]
+  draws          Draw[]
+  expenses       Expense[]
+  notifications  Notification[]
+}
+
+model AdminSession {
+  id         String    @id @default(cuid())
+  adminId    String
+  tokenHash  String    @unique // le jeton brut n'est jamais stocké
+  ip         String?
+  userAgent  String?
+  expiresAt  DateTime
+  revokedAt  DateTime?
+  createdAt  DateTime  @default(now())
+
+  admin      Admin     @relation(fields: [adminId], references: [id], onDelete: Cascade)
+
+  @@index([adminId])
+}
+
+model AuditLog {
+  id          String   @id @default(cuid())
+  adminId     String?
+  action      String   // ex. "payment.approve", "raffle.suspend"
+  entityType  String
+  entityId    String?
+  details     Json?
+  ip          String?
+  createdAt   DateTime @default(now())
+
+  admin       Admin?   @relation(fields: [adminId], references: [id], onDelete: SetNull)
+
+  @@index([entityType, entityId])
+  @@index([createdAt])
+}
+
+// ─────────────── Tombolas ───────────────
+
+model Raffle {
+  id                  String            @id @default(cuid())
+  slug                String            @unique // URL publique
+  name                String
+  description         String?
+  rules               String?           // règlement publié
+  paymentInstructions String?           // numéros M-Pesa / Airtel / Orange à payer
+  imageKey            String?
+  bannerKey           String?
+  logoKey             String?
+  status              RaffleStatus      @default(DRAFT)
+  startsAt            DateTime?
+  endsAt              DateTime?
+  ticketCount         Int
+  firstNumber         Int               @default(1)
+  minPerOrder         Int               @default(1)
+  maxPerOrder         Int               @default(50)
+  reservationMinutes  Int               @default(10)
+  allowMultipleWins   Boolean           @default(false)
+  winnerNameDisplay   WinnerNameDisplay @default(FIRST_INITIAL)
+  closedAt            DateTime?
+  archivedAt          DateTime?
+  createdAt           DateTime          @default(now())
+  updatedAt           DateTime          @updatedAt
+
+  currencies  RaffleCurrency[]
+  packs       PricePack[]
+  promotions  Promotion[]
+  prizes      Prize[]
+  tickets     Ticket[]
+  orders      Order[]
+  draws       Draw[]
+  winners     Winner[]
+  expenses    Expense[]
+
+  @@index([status])
+}
+
+model RaffleCurrency {
+  id         String   @id @default(cuid())
+  raffleId   String
+  currency   Currency
+  enabled    Boolean  @default(true)
+  unitPrice  Decimal  @db.Decimal(14, 2)
+
+  raffle     Raffle   @relation(fields: [raffleId], references: [id], onDelete: Cascade)
+
+  @@unique([raffleId, currency])
+}
+
+model PricePack {
+  id        String    @id @default(cuid())
+  raffleId  String
+  name      String    // ex. « Pack 5 billets »
+  quantity  Int
+  currency  Currency
+  price     Decimal   @db.Decimal(14, 2)
+  active    Boolean   @default(true)
+  startsAt  DateTime?
+  endsAt    DateTime?
+
+  raffle    Raffle    @relation(fields: [raffleId], references: [id], onDelete: Cascade)
+  orders    Order[]
+
+  @@index([raffleId])
+}
+
+model Promotion {
+  id            String       @id @default(cuid())
+  raffleId      String
+  name          String
+  currency      Currency
+  discountType  DiscountType
+  value         Decimal      @db.Decimal(14, 2)
+  startsAt      DateTime
+  endsAt        DateTime
+  active        Boolean      @default(true)
+
+  raffle        Raffle       @relation(fields: [raffleId], references: [id], onDelete: Cascade)
+  orders        Order[]
+
+  @@index([raffleId])
+}
+
+model Prize {
+  id          String   @id @default(cuid())
+  raffleId    String
+  rank        Int      // 1 = premier lot
+  title       String
+  description String?
+  imageKey    String?
+
+  raffle      Raffle   @relation(fields: [raffleId], references: [id], onDelete: Cascade)
+  winner      Winner?
+
+  @@unique([raffleId, rank])
+}
+
+// ─────────────── Billetterie ───────────────
+
+// Un enregistrement par numéro, créé à l'ouverture de la tombola.
+// L'unicité (raffleId, number) + verrous de ligne empêchent la double vente.
+model Ticket {
+  id              String       @id @default(cuid())
+  raffleId        String
+  number          Int
+  status          TicketStatus @default(AVAILABLE)
+  currentOrderId  String?
+  reservedUntil   DateTime?
+  verifyCode      String       @unique // utilisé par le QR code, sans donnée personnelle
+  soldAt          DateTime?
+  updatedAt       DateTime     @updatedAt
+
+  raffle          Raffle       @relation(fields: [raffleId], references: [id], onDelete: Restrict)
+  currentOrder    Order?       @relation("CurrentOrder", fields: [currentOrderId], references: [id])
+  orderItems      OrderItem[]
+  winners         Winner[]
+
+  @@unique([raffleId, number])
+  @@index([raffleId, status])
+  @@index([reservedUntil])
+}
+
+model Participant {
+  id         String   @id @default(cuid())
+  fullName   String
+  phone      String   @unique // format normalisé +243XXXXXXXXX
+  createdAt  DateTime @default(now())
+
+  orders         Order[]
+  notifications  Notification[]
+}
+
+model Order {
+  id             String      @id @default(cuid())
+  code           String      @unique // ex. TMB-7K3F, sert d'accès avec le téléphone
+  raffleId       String
+  participantId  String
+  status         OrderStatus @default(RESERVED)
+  currency       Currency
+  quantity       Int
+  subtotal       Decimal     @db.Decimal(14, 2)
+  discount       Decimal     @default(0) @db.Decimal(14, 2)
+  total          Decimal     @db.Decimal(14, 2)
+  packId         String?
+  promotionId    String?
+  reservedUntil  DateTime
+  confirmedAt    DateTime?
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+
+  raffle         Raffle      @relation(fields: [raffleId], references: [id], onDelete: Restrict)
+  participant    Participant @relation(fields: [participantId], references: [id], onDelete: Restrict)
+  pack           PricePack?  @relation(fields: [packId], references: [id])
+  promotion      Promotion?  @relation(fields: [promotionId], references: [id])
+  items          OrderItem[]
+  currentTickets Ticket[]    @relation("CurrentOrder")
+  payments       Payment[]
+  notifications  Notification[]
+
+  @@index([raffleId, status])
+  @@index([participantId])
+}
+
+// Historique figé : reste intact même si la commande expire et le billet est libéré.
+model OrderItem {
+  id         String   @id @default(cuid())
+  orderId    String
+  ticketId   String
+  number     Int
+  unitPrice  Decimal  @db.Decimal(14, 2)
+
+  order      Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  ticket     Ticket   @relation(fields: [ticketId], references: [id], onDelete: Restrict)
+
+  @@unique([orderId, ticketId])
+}
+
+// ─────────────── Paiements ───────────────
+
+model Payment {
+  id              String          @id @default(cuid())
+  orderId         String
+  operator        PaymentOperator
+  method          PaymentMethod   @default(MANUAL)
+  transactionRef  String          // identifiant de transaction de l'opérateur
+  senderPhone     String
+  amount          Decimal         @db.Decimal(14, 2)
+  currency        Currency
+  proofKey        String?         // capture stockée en privé
+  status          PaymentStatus   @default(SUBMITTED)
+  rejectionReason String?
+  reviewedById    String?
+  reviewedAt      DateTime?
+  createdAt       DateTime        @default(now())
+
+  order           Order           @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  reviewedBy      Admin?          @relation(fields: [reviewedById], references: [id], onDelete: SetNull)
+
+  // Une même transaction ne peut jamais être utilisée deux fois.
+  @@unique([operator, transactionRef])
+  @@index([status])
+}
+
+// ─────────────── Tirages et résultats ───────────────
+
+model Draw {
+  id            String    @id @default(cuid())
+  raffleId      String
+  drawnAt       DateTime
+  recordedById  String
+  notes         String?
+  proofKey      String?   // PV ou vidéo du tirage
+  publishedAt   DateTime?
+  createdAt     DateTime  @default(now())
+
+  raffle        Raffle    @relation(fields: [raffleId], references: [id], onDelete: Restrict)
+  recordedBy    Admin     @relation(fields: [recordedById], references: [id], onDelete: Restrict)
+  winners       Winner[]
+}
+
+model Winner {
+  id         String   @id @default(cuid())
+  drawId     String
+  raffleId   String
+  prizeId    String   @unique // un lot = un seul gagnant
+  ticketId   String
+  createdAt  DateTime @default(now())
+
+  draw       Draw     @relation(fields: [drawId], references: [id], onDelete: Cascade)
+  raffle     Raffle   @relation(fields: [raffleId], references: [id], onDelete: Restrict)
+  prize      Prize    @relation(fields: [prizeId], references: [id], onDelete: Restrict)
+  ticket     Ticket   @relation(fields: [ticketId], references: [id], onDelete: Restrict)
+
+  // « Un billet = un lot » est vérifié par le service selon Raffle.allowMultipleWins.
+  @@index([raffleId, ticketId])
+}
+
+// ─────────────── Notifications et finances ───────────────
+
+model Notification {
+  id             String               @id @default(cuid())
+  audience       NotificationAudience
+  adminId        String?              // null + ADMIN = tous les admins
+  participantId  String?
+  orderId        String?
+  type           String               // ex. "payment.confirmed", "draw.reminder"
+  title          String
+  body           String
+  readAt         DateTime?
+  createdAt      DateTime             @default(now())
+
+  admin          Admin?       @relation(fields: [adminId], references: [id], onDelete: Cascade)
+  participant    Participant? @relation(fields: [participantId], references: [id], onDelete: Cascade)
+  order          Order?       @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([audience, readAt])
+  @@index([participantId])
+}
+
+model Expense {
+  id           String   @id @default(cuid())
+  raffleId     String
+  label        String
+  amount       Decimal  @db.Decimal(14, 2)
+  currency     Currency
+  spentAt      DateTime
+  createdById  String
+  createdAt    DateTime @default(now())
+
+  raffle       Raffle   @relation(fields: [raffleId], references: [id], onDelete: Restrict)
+  createdBy    Admin    @relation(fields: [createdById], references: [id], onDelete: Restrict)
+
+  @@index([raffleId, currency])
+}

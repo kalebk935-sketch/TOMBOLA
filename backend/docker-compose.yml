@@ -1,0 +1,25 @@
+# Déploiement sur un VPS : docker compose up -d --build
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: tombola
+      POSTGRES_USER: tombola
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Définir DB_PASSWORD}
+    volumes: [pgdata:/var/lib/postgresql/data]
+  api:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://tombola:${DB_PASSWORD}@db:5432/tombola
+      NODE_ENV: production
+    depends_on: [db]
+  caddy: # HTTPS automatique (Let's Encrypt)
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    volumes: [./Caddyfile:/etc/caddy/Caddyfile:ro, ./frontend-dist:/srv:ro, caddy_data:/data]
+    depends_on: [api]
+volumes: { pgdata: {}, caddy_data: {} }

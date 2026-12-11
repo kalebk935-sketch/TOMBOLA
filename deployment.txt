@@ -1,0 +1,113 @@
+GUIDE DE DÉPLOIEMENT — TOMBOLA
+Supabase (PostgreSQL + Storage) / Render (API NestJS) / Vercel (frontend React/Vite)
+
+IMPORTANT — architecture
+Supabase fournit ici la base PostgreSQL et le stockage objet. Il n’héberge pas directement l’API NestJS persistante de ce dépôt. Il faut donc également déployer le backend sur un hébergeur de conteneurs/serveur Node tel que Render ou Railway. Le backend utilise des tâches planifiées (expiration des réservations, transitions et rappels) : choisir une instance toujours active, pas une fonction serverless qui s’arrête entre les requêtes.
+
+Le frontend appelle les routes relatives /api. Le proxy Vite actuel ne fonctionne qu’en développement. En production, Vercel doit réécrire /api vers l’URL publique de l’API, tout en servant la SPA React pour les autres routes.
+
+1. PRÉPARER SUPABASE
+
+1. Créer un projet Supabase et choisir une région proche de l’hébergeur de l’API.
+2. Enregistrer le mot de passe de la base dans un gestionnaire sécurisé.
+3. Dans le tableau de bord, ouvrir Connect et copier l’URI PostgreSQL. Pour un backend persistant, utiliser la connexion directe si le réseau de l’hébergeur prend en charge IPv6; sinon, utiliser le pooler partagé en mode session. Éviter le pooler en mode transaction pour les migrations Prisma de ce projet.
+4. Ajouter sslmode=require à l’URI si ce paramètre n’y figure pas. Encoder en URL les caractères spéciaux du mot de passe. Ne jamais committer cette URI.
+5. Dans Storage, créer manuellement deux buckets :
+   - tombola-prive : privé; utilisé pour les preuves de paiement.
+   - tombola-public : public; utilisé pour les photos, logos et bannières.
+   Vérifier soigneusement leur visibilité. Ne pas exécuter scripts/init-storage.mjs contre Supabase : ce script local crée des buckets et applique une politique S3 qui n’est pas le parcours recommandé pour configurer leur visibilité dans Supabase.
+6. Dans les paramètres S3 de Storage, activer l’accès S3 et générer une paire Access Key ID / Secret Access Key. Copier aussi l’endpoint et la région indiqués par Supabase. Ces clés donnent un accès serveur aux buckets : ne jamais les placer dans le frontend, Vercel ou le dépôt Git.
+7. Conserver l’URL publique de base du bucket tombola-public, au format indiqué par Supabase, par exemple : https://<project-ref>.supabase.co/storage/v1/object/public/tombola-public
+
+Documentation officielle :
+- PostgreSQL : https://supabase.com/docs/guides/database/connecting-to-postgres
+- Stockage S3 : https://supabase.com/docs/guides/storage/s3/authentication
+- Compatibilité S3 : https://supabase.com/docs/guides/storage/s3/compatibility
+- Buckets : https://supabase.com/docs/guides/storage/buckets/creating-buckets
+
+2. APPLIQUER LE SCHÉMA ET CRÉER LE PREMIER ADMIN
+
+À partir du poste local, ouvrir PowerShell, aller dans backend, puis définir l’URI Supabase dans la session courante. Utiliser uniquement la base de production visée après avoir vérifié le projet et son URI :
+
+  Set-Location backend
+  $env:DATABASE_URL = "<URI PostgreSQL Supabase avec sslmode=require>"
+  npm run db:deploy
+
+Cette commande applique les migrations existantes, sans créer une nouvelle migration. Après vérification du succès, créer le super-administrateur une seule fois :
+
+  $env:SUPERADMIN_USERNAME = "<identifiant admin>"
+  $env:SUPERADMIN_PASSWORD = "<mot de passe long, unique et conservé en lieu sûr>"
+  npm run db:seed
+
+Ne pas utiliser les identifiants de développement admin / AdminDev!2026 en production. Ne jamais publier les valeurs secrètes dans un terminal partagé, un commit ou un fichier de configuration versionné. Si l’URI Supabase est uniquement accessible en IPv6 depuis le poste local, exécuter les migrations depuis un environnement qui supporte IPv6 ou utiliser la connexion session compatible IPv4 indiquée par Supabase.
+
+3. DÉPLOYER L’API NESTJS SUR RENDER (OU ÉQUIVALENT)
+
+1. Pousser le dépôt sur un fournisseur Git privé/public selon les besoins. Vérifier que backend/.env n’est pas suivi par Git; ne jamais committer aucun fichier .env ou secret.
+2. Créer un service Web Render connecté au dépôt et choisir Docker.
+3. Régler le répertoire racine sur backend; utiliser backend/Dockerfile. Ce Dockerfile construit NestJS, applique `prisma migrate deploy` au démarrage puis lance `dist/main.js`.
+4. Configurer les variables d’environnement dans le tableau de bord du service :
+   - DATABASE_URL : URI PostgreSQL Supabase avec SSL.
+   - NODE_ENV : production.
+   - FRONTEND_URL : origine exacte de production Vercel, sans chemin, par exemple https://tombola-exemple.vercel.app.
+   - SUPERADMIN_USERNAME et SUPERADMIN_PASSWORD : mêmes identifiants sécurisés que pour le seed; à conserver hors du code.
+   - S3_ENDPOINT : endpoint S3 copié des paramètres Supabase.
+   - S3_REGION : région copiée des paramètres S3 Supabase.
+   - S3_ACCESS_KEY et S3_SECRET_KEY : clés S3 serveur Supabase.
+   - S3_PRIVATE_BUCKET : tombola-prive.
+   - S3_PUBLIC_BUCKET : tombola-public.
+   - PUBLIC_MEDIA_URL : URL publique de base du bucket tombola-public.
+   - PUBLIC_APP_URL : URL publique Vercel; mettre à jour si le domaine change, car les QR codes l’utilisent.
+   - PORT : laisser l’hébergeur le fournir automatiquement.
+5. Déployer et vérifier les logs : migrations appliquées et Nest démarré. Tester GET https://<api-host>/api/raffles; une liste JSON doit être renvoyée.
+6. Garder une seule instance au début, ou vérifier la stratégie des tâches planifiées avant d’activer plusieurs instances pour éviter le traitement multiple des tâches.
+
+4. CONFIGURER LE PROXY VERCEL ET LA SPA
+
+Le code frontend utilise fetch('/api...') et le cookie d’administration est HttpOnly, Secure en production et limité à /api. Le proxy de même origine évite de modifier cette logique et permet au navigateur d’envoyer le cookie. Le proxy Vite présent dans vite.config.ts ne s’applique pas au déploiement.
+
+Dans frontend, créer vercel.json (ou fusionner ces règles avec un fichier existant), en remplaçant <api-host> par le domaine Render réel :
+
+  {
+    "$schema": "https://openapi.vercel.sh/vercel.json",
+    "rewrites": [
+      { "source": "/api/:path*", "destination": "https://<api-host>/api/:path*" },
+      { "source": "/(.*)", "destination": "/index.html" }
+    ]
+  }
+
+Garder la règle API avant le fallback SPA. Cela transmet les routes /api vers Nest et permet aussi le rechargement direct des routes React, notamment /admin/connexion, /t/<slug> et /verifier/<code>.
+
+Documentation officielle :
+- Vite sur Vercel : https://vercel.com/docs/frameworks/frontend/vite
+- Configuration vercel.json / rewrites : https://vercel.com/docs/project-configuration/vercel-json
+
+5. DÉPLOYER LE FRONTEND SUR VERCEL
+
+1. Importer le dépôt dans Vercel.
+2. Régler Root Directory sur frontend et confirmer que Vercel détecte Vite.
+3. Build Command : npm run build. Output Directory : dist. Install Command : npm install (ou le choix automatique de Vercel).
+4. Ajouter le vercel.json de proxy et fallback SPA, puis déployer.
+5. Ajouter le domaine final au projet Vercel si souhaité et attendre le déploiement de production.
+6. Reporter l’origine exacte de production dans FRONTEND_URL du backend et l’URL finale dans PUBLIC_APP_URL; redéployer le backend après changement de ces variables.
+7. Aucune clé Supabase n’est nécessaire dans le frontend : les appels passent par l’API Nest et Vercel. Ne jamais y ajouter DATABASE_URL, S3_SECRET_KEY, une clé service_role ou les secrets S3.
+
+6. VÉRIFICATIONS APRÈS DÉPLOIEMENT
+
+1. Ouvrir https://<domaine-vercel>/ et vérifier que les tombolas publiques se chargent.
+2. Ouvrir directement /admin/connexion et recharger la page : elle doit rester servie par la SPA.
+3. Se connecter avec le compte créé par le seed; contrôler que le cookie admin est posé en Secure/HttpOnly et que les requêtes /api aboutissent via Vercel.
+4. Vérifier la création d’une tombola de test, son prix, son lot et sa publication. Ne pas créer de transaction ou preuve fictive sur des données de production.
+5. Si un environnement de paiement réel est utilisé, ne valider qu’après vérification sur le compte opérateur. Sinon, faire les essais dans une base de test et un stockage séparés.
+6. Tester l’envoi de photo publique, puis une preuve privée : l’URL d’une preuve doit être temporaire et le bucket de preuves ne doit pas être public.
+7. Vérifier la génération PDF et le QR code; le QR doit ouvrir le domaine final grâce à PUBLIC_APP_URL.
+8. Confirmer que le backend reste actif pour les tâches planifiées et que l’horloge et le fuseau des dates de tombola sont cohérents.
+
+7. SÉCURITÉ, SAUVEGARDES ET MISES À JOUR
+
+- Conserver les secrets uniquement dans les variables du fournisseur backend et dans un gestionnaire de secrets; protéger aussi les sauvegardes.
+- Activer les sauvegardes Supabase selon le plan, et tester régulièrement une restauration avant une migration importante.
+- Vérifier les migrations et sauvegarder avant toute évolution de schéma; le conteneur applique `prisma migrate deploy` à chaque démarrage mais n’effectue pas de sauvegarde.
+- Ne pas utiliser une base de démonstration ou de test pour les ventes réelles.
+- Après chaque déploiement, vérifier les logs Render, les logs réseau Vercel, les routes API, l’upload S3 et les paramètres CORS/cookie.
+- CORS doit rester limité à l’origine du frontend de production; ne pas utiliser `*` avec des cookies.

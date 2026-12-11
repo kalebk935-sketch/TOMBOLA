@@ -1,0 +1,23 @@
+@import "tailwindcss";
+@import "@fontsource-variable/bricolage-grotesque";
+@import "@fontsource/figtree/400.css";
+@import "@fontsource/figtree/600.css";
+
+@theme {
+  --font-display: "Bricolage Grotesque Variable", "Arial Narrow", sans-serif;
+  --font-sans: "Figtree", system-ui, sans-serif;
+  --color-ink: #14213D;      /* texte, en-têtes */
+  --color-paper: #F3F5F9;    /* fond */
+  --color-cobalt: #1D4ED8;   /* actions */
+  --color-stub: #F6C343;     /* numéro sélectionné */
+  --color-alert: #C8102E;    /* pris, urgence */
+}
+
+body { @apply bg-paper text-ink font-sans antialiased; padding-bottom: env(safe-area-inset-bottom); }
+:focus-visible { outline: 3px solid var(--color-cobalt); outline-offset: 2px; }
+
+/* Talon de billet : bord supérieur perforé */
+.stub { position: relative; }
+.stub::before { content: ""; position: absolute; inset: 0 0 auto; height: 4px;
+  background: radial-gradient(circle at 3px -1px, var(--color-paper) 2.5px, transparent 3px) 0 0 / 6px 4px repeat-x; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
